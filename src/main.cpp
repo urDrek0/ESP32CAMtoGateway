@@ -25,12 +25,9 @@
 const char* ssid = "Lantai 2.2";
 const char* password = "jammalam";
 
-const char* gatewayAddress = "http://esp32gate.local/register";
-const char* gatewayUploadUrl = "http://esp32gate.local/upload-image";
-
-// IP Gateway ESP32-S3
-// const char* gatewayAddress = "http://192.168.1.110/register";
-// const char* gatewayUploadUrl = "http://192.168.1.110/upload-image";
+// IP Gateway ESP32-S3 (Static)
+const char* gatewayAddress = "http://192.168.1.107/register";
+const char* gatewayUploadUrl = "http://192.168.1.107/upload-image";
 
 #define PIN_PIR 2
 
@@ -53,7 +50,7 @@ void advertiseDevice() {
     lastAdvertTime = currentMillis;
     HTTPClient http;
     http.setReuse(true);
-    http.setTimeout(5000); // Timeout untuk iklan
+    http.setTimeout(5000); 
     http.begin(gatewayAddress);
     http.addHeader("Content-Type", "application/octet-stream");
 
@@ -63,7 +60,7 @@ void advertiseDevice() {
     int httpResponseCode = http.POST(json);
     if (httpResponseCode == 200 || httpResponseCode == 201) {
       if (!isRegistered) {
-        Serial.println("Berhasil terdaftar!");
+        Serial.println("✅ Berhasil terdaftar di Gateway!");
         isRegistered = true;
       }
     }
@@ -77,59 +74,72 @@ void captureAndPushImage() {
 
   camera_fb_t * fb = esp_camera_fb_get();
   if (!fb) {
-    Serial.println("Gagal ambil gambar!");
+    Serial.println("❌ Gagal ambil gambar dari lensa!");
     return;
   }
 
   HTTPClient http;
   http.begin(gatewayUploadUrl);
-  
-  // PERBAIKAN: Set timeout global 20 detik untuk kirim foto
   http.setConnectTimeout(10000);
   http.setTimeout(30000); 
-  
   http.setReuse(false);
-  // UBAH Content-Type menjadi text/plain
   http.addHeader("Content-Type", "text/plain");
 
   if (motionDetected) {
     http.addHeader("X-Motion-Detected", "true");
-    Serial.println("Motion detected! Mengirim gambar...");
+    Serial.println("🚨 Motion detected! Mempersiapkan gambar...");
   } else {
     http.addHeader("X-Motion-Detected", "false");
-    Serial.println("No motion detected! Mengirim gambar...");
-    motionDetected = false;
+    Serial.println("📸 Permintaan manual! Mempersiapkan gambar...");
   }
+  motionDetected = false; // Reset trigger gerakan
 
-  // --- SOLUSI: UBAH BINARY KE TEKS HEXADECIMAL ---
+  // Ubah Binary ke Hexadecimal
   char* hexBuf = new char[fb->len * 2 + 1];
   for (int i = 0; i < fb->len; i++) {
     sprintf(hexBuf + (i * 2), "%02X", fb->buf[i]);
   }
-  hexBuf[fb->len * 2] = '\0'; // Penutup string
+  hexBuf[fb->len * 2] = '\0'; 
 
-  Serial.printf("Mengirim gambar (%zu bytes -> HEX %zu chars)...\n", fb->len, fb->len * 2);
+  Serial.printf("Mengirim paket raksasa (%zu bytes -> HEX %zu chars)...\n", fb->len, fb->len * 2);
   
-  // Kirim string Hexadecimal-nya
-  int httpResponseCode = http.POST(hexBuf);
-  delete[] hexBuf; // Bersihkan RAM setelah kirim
-  // ----------------------------------------------
+  // --- SISTEM NGOTOT (RETRY): Coba gedor pintu Gateway sampai 3 kali! ---
+  int httpResponseCode = -1;
+  int percobaan = 0;
+  
+  while (httpResponseCode <= 0 && percobaan < 3) {
+    Serial.printf("Mencoba kirim ke Gateway (Percobaan %d)...\n", percobaan + 1);
+    httpResponseCode = http.POST(hexBuf); 
+    
+    if (httpResponseCode <= 0) {
+      Serial.printf("❌ Ditolak/Gagal: %s. Tunggu Gateway nafas 2 detik...\n", http.errorToString(httpResponseCode).c_str());
+      delay(2000); // Tunggu Gateway selesai ngobrol sama Telegram
+      percobaan++;
+    }
+  }
+
+  delete[] hexBuf; // Bersihkan RAM
+  // ----------------------------------------------------------------------
 
   if (httpResponseCode > 0) {
-    Serial.printf("Respons Gateway: %d\n", httpResponseCode);
+    Serial.printf("✅ Respons Gateway: %d (SUKSES)\n", httpResponseCode);
   } else {
-    Serial.printf("Gagal upload: %s (%d)\n", http.errorToString(httpResponseCode).c_str(), httpResponseCode);
+    Serial.println("🚨 GAGAL TOTAL SETELAH 3 KALI PERCOBAAN!");
   }
 
   http.end();
   esp_camera_fb_return(fb);
 }
 
-// Handlers (Tetap)
+// --- PERBAIKAN: Handler Trigger yang lebih berisik ---
 void handleGetInfo() { server.send(200, "application/json", "{\"ip\":\""+WiFi.localIP().toString()+"\"}"); }
-void handleTriggerPhoto() { server.send(202, "Accepted"); takeAndSendPhoto = true; }
 
-// PERBAIKAN: Jangan pakai Serial.println di dalam ISR
+void handleTriggerPhoto() { 
+  Serial.println("\n>>> [Sinyal Masuk] Perintah Ambil Foto Manual Diterima!");
+  server.send(200, "text/plain", "Trigger Received"); 
+  takeAndSendPhoto = true; 
+}
+
 void IRAM_ATTR handleMotionDetected() {
   takeAndSendPhoto = true;
   motionDetected = true;
@@ -137,13 +147,16 @@ void IRAM_ATTR handleMotionDetected() {
 
 void setup() {
   Serial.begin(115200);
+  WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
   
-  // WAJIB: S3 butuh koneksi stabil
+  // --- PERBAIKAN: Ketahanan WiFi ---
   WiFi.setSleep(false); 
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(true);
   
-  Serial.println("\nWiFi OK");
+  Serial.println("\nWiFi OK. IP: " + WiFi.localIP().toString());
 
   camera_config_t config;
   config.ledc_channel = LEDC_CHANNEL_0;
@@ -159,18 +172,23 @@ void setup() {
   config.xclk_freq_hz = 20000000;
   config.pixel_format = PIXFORMAT_JPEG;
   
-  config.frame_size = FRAMESIZE_QVGA; // Mulai dari kecil dulu
-  config.jpeg_quality = 12; // Sedikit lebih tajam tapi file tetap kecil
+  config.frame_size = FRAMESIZE_QVGA; 
+  config.jpeg_quality = 12; 
   config.fb_count = 2;
 
   esp_err_t err = esp_camera_init(&config);
-  if (err != ESP_OK) return;
+  if (err != ESP_OK) {
+    Serial.printf("Kamera gagal inisialisasi dengan error 0x%x", err);
+    return;
+  }
 
-  server.on("/trigger", handleTriggerPhoto);
+  // --- PERBAIKAN: Rute HTTP_GET diperjelas ---
+  server.on("/trigger", HTTP_GET, handleTriggerPhoto);
   server.begin();
   
   pinMode(PIN_PIR, INPUT);
-  attachInterrupt(digitalPinToInterrupt(PIN_PIR), handleMotionDetected, FALLING);
+  // Umumnya PIR aktif di HIGH (RISING), kalau malah diam terus, kembalikan ke FALLING
+  attachInterrupt(digitalPinToInterrupt(PIN_PIR), handleMotionDetected, RISING);
 }
 
 void loop() {
@@ -179,7 +197,6 @@ void loop() {
 
   if (takeAndSendPhoto) {
     captureAndPushImage();
-    // Cooldown dikurangi karena S3 lebih cepat
     delay(3000); 
   }
 }
